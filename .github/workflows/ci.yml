@@ -1,0 +1,232 @@
+name: ci
+
+# Minimal public test mirror of cloudflare-console (code @ 3ed0714b38513e961e5fc2652a38348dc123d84c).
+# Scope notes (by owner instruction):
+# - No documentation files (README/docs/*.md) and no review/dev-tooling artifacts are pushed here.
+# - Checks that inherently validate documentation text (npm run deploy:check, r5-cleanup groups 4/5/6,
+#   live-check) are extracted out and explicitly reported as SKIP, not silently claimed as passing.
+# - Everything that does NOT depend on docs and IS supported by GitHub-hosted runners runs for real:
+#   Node 18/22 full smoke + functional suites, standalone unit tests, image layout check,
+#   real docker build/run + volume persistence, node:18-alpine container boot, docker compose
+#   (empty-password guard, env passthrough, read-only rootfs, non-root, volume persistence), Edge UI.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  node-tests:
+    name: Node ${{ matrix.node }} 冒烟与全部功能单测
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ['18', '22']
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ matrix.node }}
+      - name: 语法检查 + 运行时核心单测（npm run check）
+        run: npm run check
+      - name: 独立纯函数单测（path-policy / pinned-post / zone-scan）
+        run: |
+          node scripts/path-policy-test.mjs
+          node scripts/pinned-post-test.mjs
+          node scripts/zone-scan-test.mjs
+      - name: 显式列出因无文档策略抽离的检查（不伪造 PASS）
+        run: |
+          echo "SKIP deploy:check 中文档/README/.env.example/docs/HINTS 一致性检查（本公开测试仓不含文档）"
+          echo "SKIP r5-cleanup 原第 4/5/6 文档组（由 r5-cleanup-functional-test.mjs 显式打印 SKIP，第 1-3 功能组实跑）"
+          echo "SKIP live:check（live-check.mjs 明确禁止 CI=1 运行，需用户自有 Token 在本机执行）"
+      - name: 全量接口冒烟 + 功能回归套件（Node ${{ matrix.node }}）
+        env:
+          PORT: '0'
+          SMOKE_PORT_BASE: ${{ matrix.node == '18' && '23100' || '23200' }}
+        run: node scripts/smoke.mjs
+      - name: 镜像布局验收（npm run image:check）
+        run: npm run image:check
+
+  docker-build-run:
+    name: 真实 Docker build/run + 卷持久化 + Node18-alpine 容器服务
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - name: docker build（node:22-alpine）
+        run: docker build -t cf-console:ci .
+      - name: 容器健康/就绪/非 root/命名卷写入与重启持久化 + 容器内加密模块自检
+        run: |
+          set -euo pipefail
+          docker volume create cf-ci-data
+          docker run -d --name cf-ci -p 127.0.0.1:18080:8080 \
+            -e ADMIN_USER=ci -e ADMIN_PASSWORD=ci-pass-12345 \
+            -v cf-ci-data:/app/data \
+            cf-console:ci
+          ok=0
+          for i in $(seq 1 40); do
+            if curl -fsS http://127.0.0.1:18080/api/health > /tmp/health.json 2>/dev/null; then ok=1; break; fi
+            sleep 1
+          done
+          docker logs cf-ci || true
+          [ "$ok" = "1" ]
+          cat /tmp/health.json
+          grep -q '"ok":true' /tmp/health.json
+          rc=0
+          for i in $(seq 1 30); do
+            code=$(curl -sS -o /tmp/ready.json -w '%{http_code}' http://127.0.0.1:18080/api/ready)
+            if [ "$code" = "200" ]; then rc=1; break; fi
+            sleep 1
+          done
+          cat /tmp/ready.json
+          [ "$rc" = "1" ]
+          uid=$(docker exec cf-ci id -u)
+          echo "container uid=$uid"
+          [ "$uid" != "0" ]
+          # 非 root 对命名卷真实写入标记
+          docker exec cf-ci sh -c 'printf "persist-22" > /app/data/ci-volume-marker && cat /app/data/ci-volume-marker' | grep -q 'persist-22'
+          # 容器内直接调用 server/crypto.js（验证 alpine/musl 下 scrypt 等运行）
+          docker exec cf-ci node -e "const c=require('/app/server/crypto.js'); (async()=>{ const h=c.hashPassword('pw-check-123'); if(!await c.verifyPasswordAsync('pw-check-123', h.salt, h.hash)) process.exit(1); if(await c.verifyPasswordAsync('wrong-pw', h.salt, h.hash)) process.exit(1); console.log('container scrypt ok'); })().catch(e=>{console.error(e);process.exit(1);})"
+          # 重启容器后命名卷标记与服务就绪保持
+          docker restart cf-ci
+          ok2=0
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18080/api/health >/dev/null 2>&1; then ok2=1; break; fi
+            sleep 1
+          done
+          [ "$ok2" = "1" ]
+          docker exec cf-ci cat /app/data/ci-volume-marker | grep -q 'persist-22'
+      - name: 清理 node:22 容器
+        run: docker rm -f cf-ci || true
+      - name: node:18-alpine 真容器直接启动 server 并对外提供健康/就绪接口
+        run: |
+          set -euo pipefail
+          docker run -d --name cf-ci-node18 -p 127.0.0.1:18081:8080 \
+            -v "$PWD:/src:ro" -w /src \
+            -e PORT=8080 -e DATA_DIR=/tmp/cf18-data -e ADMIN_USER=ci -e ADMIN_PASSWORD=ci-pass-12345 \
+            node:18-alpine node server/index.js
+          ver=$(docker exec cf-ci-node18 node -v)
+          echo "node:18-alpine container node version: $ver"
+          case "$ver" in v18.*) ;; *) exit 1 ;; esac
+          ok18=0
+          for i in $(seq 1 40); do
+            if curl -fsS http://127.0.0.1:18081/api/health >/tmp/h18.json 2>/dev/null; then ok18=1; break; fi
+            sleep 1
+          done
+          docker logs cf-ci-node18 || true
+          [ "$ok18" = "1" ]
+          grep -q '"ok":true' /tmp/h18.json
+          ok18r=0
+          for i in $(seq 1 30); do
+            code=$(curl -sS -o /tmp/r18.json -w '%{http_code}' http://127.0.0.1:18081/api/ready)
+            if [ "$code" = "200" ]; then ok18r=1; break; fi
+            sleep 1
+          done
+          cat /tmp/r18.json
+          [ "$ok18r" = "1" ]
+      - name: 清理全部测试容器与卷
+        if: always()
+        run: |
+          docker rm -f cf-ci cf-ci-node18 >/dev/null 2>&1 || true
+          docker volume rm cf-ci-data >/dev/null 2>&1 || true
+
+  docker-compose:
+    name: docker compose 编排（拒启守卫/透传/只读根/非 root/卷持久化）
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      ADMIN_PASSWORD: ci-compose-pass-12345
+      ADMIN_USER: compose-admin
+      WRITE_RATE_PER_MIN: '137'
+      R2_MAX_UPLOAD_MB: '48'
+      OVERVIEW_CONCURRENCY: '3'
+      LOG_FORWARD_BATCH: '7'
+    steps:
+      - uses: actions/checkout@v5
+      - name: 空 ADMIN_PASSWORD 拒启守卫
+        run: |
+          set -euo pipefail
+          if env -u ADMIN_PASSWORD docker compose config >/tmp/no-pass.out 2>&1; then
+            echo "ERROR: compose without ADMIN_PASSWORD unexpectedly succeeded"
+            cat /tmp/no-pass.out
+            exit 1
+          fi
+          echo "compose correctly refuses missing ADMIN_PASSWORD"
+          if ADMIN_PASSWORD='' docker compose config >/tmp/empty-pass.out 2>&1; then
+            echo "ERROR: compose with empty ADMIN_PASSWORD unexpectedly succeeded"
+            cat /tmp/empty-pass.out
+            exit 1
+          fi
+          echo "compose correctly refuses empty ADMIN_PASSWORD"
+      - name: compose config 渲染校验
+        run: docker compose config >/tmp/rendered-compose.yml && grep -q 'WRITE_RATE_PER_MIN' /tmp/rendered-compose.yml
+      - name: docker compose up -d --build
+        run: docker compose up -d --build
+      - name: 编排、安全加固、环境透传与数据卷重启持久化断言
+        run: |
+          set -euo pipefail
+          ok=0
+          for i in $(seq 1 45); do
+            if curl -fsS http://127.0.0.1:8091/api/health >/tmp/ch.json 2>/dev/null; then ok=1; break; fi
+            sleep 1
+          done
+          [ "$ok" = "1" ]
+          grep -q '"ok":true' /tmp/ch.json
+          rc=0
+          for i in $(seq 1 30); do
+            code=$(curl -sS -o /tmp/cr.json -w '%{http_code}' http://127.0.0.1:8091/api/ready)
+            if [ "$code" = "200" ]; then rc=1; break; fi
+            sleep 1
+          done
+          cat /tmp/cr.json
+          [ "$rc" = "1" ]
+          # 非 root
+          uid=$(docker compose exec -T cloudflare-console id -u | tr -d '\r')
+          echo "compose container uid=$uid"
+          [ "$uid" != "0" ]
+          # 只读根文件系统不可写，但 tmpfs /tmp 与命名卷 /app/data 可写
+          if docker compose exec -T cloudflare-console sh -c 'touch /app/forbidden-root-write' 2>/dev/null; then
+            echo "ERROR: root filesystem should be read_only but write succeeded"
+            exit 1
+          fi
+          docker compose exec -T cloudflare-console sh -c 'touch /tmp/ok-tmpfs-write && rm -f /tmp/ok-tmpfs-write'
+          docker compose exec -T cloudflare-console sh -c 'printf "compose-vol-v1" > /app/data/compose-marker.txt'
+          # compose 透传的环境变量在容器内真实生效
+          docker compose exec -T cloudflare-console node -e "const assert=require('node:assert'); assert.strictEqual(process.env.WRITE_RATE_PER_MIN,'137'); assert.strictEqual(process.env.R2_MAX_UPLOAD_MB,'48'); assert.strictEqual(process.env.OVERVIEW_CONCURRENCY,'3'); assert.strictEqual(process.env.LOG_FORWARD_BATCH,'7'); console.log('compose env passthrough ok');"
+          # 重启后健康/就绪与卷内标记持久
+          docker compose restart cloudflare-console
+          ok2=0
+          for i in $(seq 1 40); do
+            if curl -fsS http://127.0.0.1:8091/api/ready >/dev/null 2>&1; then ok2=1; break; fi
+            sleep 1
+          done
+          [ "$ok2" = "1" ]
+          docker compose exec -T cloudflare-console cat /app/data/compose-marker.txt | grep -q 'compose-vol-v1'
+      - name: 失败时输出 compose 日志
+        if: failure()
+        run: docker compose logs --no-color || true
+      - name: docker compose down -v 清理
+        if: always()
+        run: docker compose down -v --remove-orphans || true
+
+  ui-windows:
+    name: 无头 Edge UI 检查（windows-latest）
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+      - name: npm run ui:ci
+        run: npm run ui:ci
